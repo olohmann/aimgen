@@ -26,13 +26,42 @@ Then ask your agent for an image and it runs `aimgen` for you.
 
 ### Install the binary
 
-Requires **Go 1.25+**. The only external dependency is
+The skill just shells out to an `aimgen` binary on your `PATH`. Pick whichever
+install path fits — a **prebuilt release is the quickest and needs no Go
+toolchain**, which makes it the easiest option when you only want the skill.
+
+**Option A — Download a prebuilt release (no Go required).** Grab the archive for
+your OS/arch from the [latest release](https://github.com/olohmann/aimgen/releases/latest),
+extract it, and put `aimgen` on your `PATH`:
+
+```bash
+# macOS / Linux — set OS to "darwin" or "linux" and ARCH to "amd64" or "arm64"
+VER=0.9.0 OS=darwin ARCH=arm64
+curl -sSL -o aimgen.tar.gz \
+  "https://github.com/olohmann/aimgen/releases/download/v${VER}/aimgen_${VER}_${OS}_${ARCH}.tar.gz"
+tar -xzf aimgen.tar.gz
+sudo install "aimgen_${VER}_${OS}_${ARCH}/aimgen" /usr/local/bin/aimgen
+aimgen --version
+```
+
+On **Windows**, download `aimgen_<ver>_windows_amd64.zip` from the releases page,
+unzip it, and move `aimgen.exe` somewhere on your `PATH`. Every release also ships
+`checksums.txt` (sha256) so you can verify the download:
+
+```bash
+shasum -a 256 -c checksums.txt      # use sha256sum -c on Linux
+```
+
+Have the GitHub CLI? `gh release download v0.9.0 -R olohmann/aimgen` fetches all
+the assets at once.
+
+**Option B — Build with Go (1.25+).** The only external dependency is
 [`BurntSushi/toml`](https://github.com/BurntSushi/toml); everything else is
 standard library.
 
 ```bash
 go install github.com/olohmann/aimgen@latest   # -> $GOBIN (or $GOPATH/bin)
-aimgen --help                                  # verify it's on PATH
+aimgen --version                               # verify it's on PATH
 ```
 
 Prefer building from a clone? See [Build from source](#build-from-source).
@@ -190,10 +219,10 @@ default.** Default config file: `$XDG_CONFIG_HOME/aimgen/config.toml`
 Other flags: `--prompt` (alternative to the positional arg), `--image`
 (repeatable; edit an existing image), `--mask` (inpainting mask, requires
 `--image`), `--quiet` (no spinner), `--verbose` (redacted request/response
-summary), `--init-config`, `--help`. With `-n > 1`, output files become
-`<stem>_1.png`, `<stem>_2.png`, … The request paths are configurable in the TOML
-config via `api_path` (generation) and `edit_api_path` (edits). Run
-`aimgen --help` for the authoritative flag list.
+summary), `--init-config`, `--version` (print version and exit), `--help`. With
+`-n > 1`, output files become `<stem>_1.png`, `<stem>_2.png`, … The request paths
+are configurable in the TOML config via `api_path` (generation) and
+`edit_api_path` (edits). Run `aimgen --help` for the authoritative flag list.
 
 ### Exit codes
 

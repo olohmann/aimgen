@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "graft": {
+      "type": "local",
+      "command": "graft",
+      "args": ["mcp"],
+      "env": {},
+      "tools": ["*"]
+    },
+    "context7": {
+      "type": "http",
+      "url": "https://mcp.context7.com/mcp",
+      "headers": {
+        "CONTEXT7_API_KEY": "ctx7sk-5b863790-5f07-4eb1-8127-b68303c5d7a1"
+      },
+      "tools": ["*"]
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "model": "gpt-6-astra",
+  "effortLevel": "high",
+
+  "disabledMcpServers": [
+    "flint",
+    "acr-cache",
+    "mcp-gateway",
+    "WebIQ-MCP",
+    "MoneyMoney"
+  ],
+  "contextTier": "long_context",
+  "respectGitignore": false
+}
