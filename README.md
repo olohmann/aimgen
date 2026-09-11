@@ -36,7 +36,7 @@ extract it, and put `aimgen` on your `PATH`:
 
 ```bash
 # macOS / Linux — set OS to "darwin" or "linux" and ARCH to "amd64" or "arm64"
-VER=0.9.0 OS=darwin ARCH=arm64
+VER=0.10.0 OS=darwin ARCH=arm64
 curl -sSL -o aimgen.tar.gz \
   "https://github.com/olohmann/aimgen/releases/download/v${VER}/aimgen_${VER}_${OS}_${ARCH}.tar.gz"
 tar -xzf aimgen.tar.gz
@@ -52,7 +52,7 @@ unzip it, and move `aimgen.exe` somewhere on your `PATH`. Every release also shi
 shasum -a 256 -c checksums.txt      # use sha256sum -c on Linux
 ```
 
-Have the GitHub CLI? `gh release download v0.9.0 -R olohmann/aimgen` fetches all
+Have the GitHub CLI? `gh release download v0.10.0 -R olohmann/aimgen` fetches all
 the assets at once.
 
 **Option B — Build with Go (1.25+).** The only external dependency is
