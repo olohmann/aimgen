@@ -24,10 +24,13 @@ const usageText = `aimgen - generate images via the Azure AI Foundry images endp
 Usage:
   aimgen [flags] <prompt>
   aimgen [flags] --prompt "<prompt>"
+  aimgen [flags] --prompt-file prompt.txt
   aimgen [flags] --image input.png <prompt>
 
 Flags:
   --prompt string       Prompt text (or pass as a positional argument)
+  --prompt-file string  Read prompt text from a file instead of a string
+                        Cannot be combined with --prompt or positional arguments.
   --image string        Input image to edit; repeat --image for multiple inputs.
                         When set, aimgen calls the edits endpoint instead of generation.
   --mask string         PNG mask for inpainting (requires --image)
@@ -40,7 +43,8 @@ Flags:
   -n int                Number of images to generate
   --compression int     Output compression (0-100)
   -o, --out string      Output path stem (index suffix added when n>1)
-  --timeout int         HTTP timeout in seconds
+                        Default: generated_image.<format>
+  --timeout int         Timeout in seconds for each token command and HTTP request
   --config string       Path to config file
   --init-config         Write a commented sample config and exit
   --quiet               Disable the spinner
@@ -72,6 +76,7 @@ func run(args []string, stdout, stderr *os.File) int {
 
 	var (
 		promptFlag   = fs.String("prompt", "", "")
+		promptFile   = fs.String("prompt-file", "", "")
 		token        = fs.String("token", "", "")
 		tokenCommand = fs.String("token-command", "", "")
 		endpoint     = fs.String("endpoint", "", "")
@@ -154,27 +159,33 @@ func run(args []string, stdout, stderr *os.File) int {
 		return exitUsage
 	}
 
-	resolvedToken, err := resolveToken(cfg)
-	if err != nil {
-		fmt.Fprintf(stderr, "aimgen: %v\n", err)
+	promptFileSet := flagSet(fs, "prompt-file")
+	if promptFileSet && (flagSet(fs, "prompt") || len(fs.Args()) > 0) {
+		fmt.Fprintln(stderr, "aimgen: --prompt-file cannot be combined with --prompt or positional arguments")
 		return exitUsage
 	}
-	cfg.Token = resolvedToken
 
 	prompt := resolvePrompt(*promptFlag, fs.Args())
+	if promptFileSet {
+		if *promptFile == "" {
+			fmt.Fprintln(stderr, "aimgen: --prompt-file requires a non-empty path")
+			return exitUsage
+		}
+		data, err := os.ReadFile(*promptFile)
+		if err != nil {
+			fmt.Fprintf(stderr, "aimgen: --prompt-file %v\n", err)
+			return exitUsage
+		}
+		prompt = strings.TrimSpace(string(data))
+	}
 	if prompt == "" {
-		fmt.Fprintln(stderr, "aimgen: a prompt is required (positional argument or --prompt)")
+		fmt.Fprintln(stderr, "aimgen: a prompt is required (positional argument, --prompt, or --prompt-file)")
 		fmt.Fprint(stderr, usageText)
 		return exitUsage
 	}
 
-	if cfg.Token == "" {
-		fmt.Fprintln(stderr, "aimgen: no token provided (use --token, $AZURE_AI_TOKEN, --token-command, or config)")
-		return exitUsage
-	}
-
-	if cfg.Count < 1 {
-		fmt.Fprintln(stderr, "aimgen: -n must be at least 1")
+	if err := validateConfig(cfg); err != nil {
+		fmt.Fprintf(stderr, "aimgen: %v\n", err)
 		return exitUsage
 	}
 
@@ -196,7 +207,18 @@ func run(args []string, stdout, stderr *os.File) int {
 	}
 	editing := len(images) > 0
 
-	outStem := firstNonEmpty(*outShort, *outLong, defaultOutput)
+	resolvedToken, err := resolveToken(cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "aimgen: %v\n", err)
+		return exitUsage
+	}
+	cfg.Token = resolvedToken
+	if cfg.Token == "" {
+		fmt.Fprintln(stderr, "aimgen: no token provided (use --token, $AZURE_AI_TOKEN, --token-command, or config)")
+		return exitUsage
+	}
+
+	outStem := firstNonEmpty(*outShort, *outLong, defaultOutputStem+"."+cfg.Format)
 
 	if *verbose {
 		logVerbose(stderr, cfg, prompt, outStem, images, *mask)

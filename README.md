@@ -85,11 +85,30 @@ export AZURE_AI_TOKEN="$(az account get-access-token --resource https://ai.azure
 export AZURE_AI_TOKEN_COMMAND="az account get-access-token --resource https://ai.azure.com --query accessToken -o tsv"
 ```
 
+Token commands run through `sh -c` on macOS/Linux and `cmd.exe /D /S /C` on
+Windows; use the corresponding shell's syntax. Local prompt, option, and input
+file checks run before authentication. `--timeout` (or `timeout_seconds` in the
+config) limits token commands and HTTP requests separately, with a default of
+120 seconds each. A timed-out token command is terminated along with its
+process tree; cancellation and pipe cleanup may take up to a few extra seconds.
+
 Quick smoke test (outside any agent):
 
 ```bash
 aimgen -o fox.png "A photograph of a red fox in an autumn forest"
 ```
+
+For a longer or multiline prompt, save the text in a file:
+
+```bash
+aimgen --prompt-file prompt.txt -o fox.png
+aimgen --image fox.png --prompt-file refinement.txt -o refined.png
+```
+
+`--prompt-file` cannot be combined with `--prompt` or positional arguments.
+Leading and trailing whitespace is removed; internal line breaks and indentation
+are preserved. Missing, unreadable, empty, or whitespace-only prompt files are
+usage errors.
 
 ## 2. Install the skill — Microsoft APM (Agent Package Manager)
 
@@ -213,16 +232,24 @@ default.** Default config file: `$XDG_CONFIG_HOME/aimgen/config.toml`
 | Output format | `--format`        | —                        | `png` |
 | Count         | `-n`              | —                        | `1` |
 | Compression   | `--compression`   | —                        | `100` |
-| Output path   | `-o` / `--out`    | —                        | `generated_image.png` |
+| Output path   | `-o` / `--out`    | —                        | `generated_image.<format>` |
 | Timeout (s)   | `--timeout`       | —                        | `120` |
 
-Other flags: `--prompt` (alternative to the positional arg), `--image`
+Other flags: `--prompt` (alternative to the positional arg), `--prompt-file`
+(read the prompt text from a file instead; mutually exclusive with
+`--prompt`/positional args), `--image`
 (repeatable; edit an existing image), `--mask` (inpainting mask, requires
 `--image`), `--quiet` (no spinner), `--verbose` (redacted request/response
 summary), `--init-config`, `--version` (print version and exit), `--help`. With
 `-n > 1`, output files become `<stem>_1.png`, `<stem>_2.png`, … The request paths
 are configurable in the TOML config via `api_path` (generation) and
 `edit_api_path` (edits). Run `aimgen --help` for the authoritative flag list.
+
+The default output extension follows the selected format (`.png`, `.jpeg`, or
+`.webp`), including when the format comes from the config file. Explicit `-o` or
+`--out` paths are used unchanged. Numeric config values preserve explicit zero:
+`output_compression = 0` is valid, while `n = 0` and `timeout_seconds = 0` are
+usage errors. Compression must be 0–100; count and timeout must be positive.
 
 ### Exit codes
 

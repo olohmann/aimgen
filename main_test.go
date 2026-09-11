@@ -19,6 +19,7 @@ func captureRun(t *testing.T, args []string, env map[string]string) (int, string
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "xdg"))
 	t.Setenv("HOME", dir)
 	t.Setenv("AZURE_AI_TOKEN", "")
+	t.Setenv("AZURE_AI_TOKEN_COMMAND", "")
 	t.Setenv("AIMGEN_ENDPOINT", "")
 	t.Setenv("AIMGEN_MODEL", "")
 	for k, v := range env {
@@ -127,6 +128,236 @@ func TestRunSuccess(t *testing.T) {
 	}
 	if string(data) != string(pngBytes) {
 		t.Error("image content mismatch")
+	}
+}
+
+func TestRunWithTokenCommand(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer cmd-token" {
+			t.Errorf("Authorization = %q, want resolved command token", got)
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]string{{"b64_json": base64.StdEncoding.EncodeToString([]byte("image"))}},
+		})
+	}))
+	defer srv.Close()
+	outPath := filepath.Join(t.TempDir(), "image.png")
+	args := []string{"--endpoint", srv.URL, "--token-command", "echo cmd-token", "--quiet", "-o", outPath, "a fox"}
+	code, stdout, stderr := captureRun(t, args, nil)
+	if code != exitOK || strings.TrimSpace(stdout) != outPath {
+		t.Fatalf("code = %d, stdout = %q, stderr = %q", code, stdout, stderr)
+	}
+}
+
+func TestRunPromptFile(t *testing.T) {
+	for _, editing := range []bool{false, true} {
+		name := "generation"
+		if editing {
+			name = "edit"
+		}
+		t.Run(name, func(t *testing.T) {
+			pngBytes := []byte("\x89PNG data")
+			encoded := base64.StdEncoding.EncodeToString(pngBytes)
+			wantPrompt := "a fox near a caf\u00e9\n  with autumn leaves"
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var prompt string
+				wantPath := defaultAPIPath
+				if editing {
+					wantPath = defaultEditPath
+					if err := r.ParseMultipartForm(1 << 20); err != nil {
+						t.Errorf("parse edit request: %v", err)
+						http.Error(w, "bad multipart", http.StatusBadRequest)
+						return
+					}
+					defer r.MultipartForm.RemoveAll()
+					prompt = r.FormValue("prompt")
+				} else {
+					var request generationRequest
+					if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+						t.Errorf("decode generation request: %v", err)
+						http.Error(w, "bad JSON", http.StatusBadRequest)
+						return
+					}
+					prompt = request.Prompt
+				}
+				if prompt != wantPrompt {
+					t.Errorf("request prompt = %q, want %q", prompt, wantPrompt)
+				}
+				if r.URL.Path != wantPath {
+					t.Errorf("request path = %q, want %q", r.URL.Path, wantPath)
+				}
+				json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]string{{"b64_json": encoded}},
+				})
+			}))
+			defer srv.Close()
+
+			dir := t.TempDir()
+			promptPath := filepath.Join(dir, "prompt with spaces.txt")
+			if err := os.WriteFile(promptPath, []byte("\n "+wantPrompt+"\n\t"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			outPath := filepath.Join(dir, "img.png")
+			args := []string{"--endpoint", srv.URL, "--token", "t", "--quiet", "-o", outPath, "--prompt-file", promptPath}
+			if editing {
+				inPath := filepath.Join(dir, "input.png")
+				if err := os.WriteFile(inPath, pngBytes, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				args = append(args, "--image", inPath)
+			}
+			code, stdout, stderr := captureRun(t, args, nil)
+			if code != exitOK {
+				t.Fatalf("code = %d, want %d (stderr: %s)", code, exitOK, stderr)
+			}
+			if strings.TrimSpace(stdout) != outPath {
+				t.Errorf("stdout = %q, want output path %q", stdout, outPath)
+			}
+			data, err := os.ReadFile(outPath)
+			if err != nil || string(data) != string(pngBytes) {
+				t.Fatalf("output = %q, err = %v", data, err)
+			}
+		})
+	}
+}
+
+func TestRunPromptFileMissing(t *testing.T) {
+	code, _, stderr := captureRun(t, []string{"--token", "t", "--prompt-file", "/no/such/prompt.txt"}, nil)
+	if code != exitUsage {
+		t.Errorf("code = %d, want %d", code, exitUsage)
+	}
+	if !strings.Contains(stderr, "--prompt-file") {
+		t.Errorf("expected prompt-file error, got %q", stderr)
+	}
+}
+
+func TestRunPromptAndPromptFileMutuallyExclusive(t *testing.T) {
+	for _, promptArgs := range [][]string{
+		{"--prompt", "a fox"},
+		{"--prompt", ""},
+		{"a fox"},
+		{""},
+	} {
+		t.Run(strings.Join(promptArgs, " "), func(t *testing.T) {
+			args := []string{"--token-command", "exit 99", "--prompt-file", "whatever.txt"}
+			args = append(args, promptArgs...)
+			code, stdout, stderr := captureRun(t, args, nil)
+			if code != exitUsage || stdout != "" || !strings.Contains(stderr, "cannot be combined") {
+				t.Fatalf("code = %d, stdout = %q, stderr = %q", code, stdout, stderr)
+			}
+		})
+	}
+}
+
+func TestRunInvalidInputBeforeTokenCommand(t *testing.T) {
+	dir := t.TempDir()
+	emptyPrompt := filepath.Join(dir, "empty.txt")
+	blankPrompt := filepath.Join(dir, "blank.txt")
+	zeroCount := filepath.Join(dir, "count.toml")
+	zeroTimeout := filepath.Join(dir, "timeout.toml")
+	for path, content := range map[string]string{
+		emptyPrompt: "",
+		blankPrompt: " \t\r\n ",
+		zeroCount:   "n = 0",
+		zeroTimeout: "timeout_seconds = 0",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"missing prompt", nil, "a prompt is required"},
+		{"empty prompt path", []string{"--prompt-file", ""}, "non-empty path"},
+		{"missing prompt file", []string{"--prompt-file", filepath.Join(dir, "missing.txt")}, "--prompt-file"},
+		{"prompt directory", []string{"--prompt-file", dir}, "--prompt-file"},
+		{"empty prompt file", []string{"--prompt-file", emptyPrompt}, "a prompt is required"},
+		{"blank prompt file", []string{"--prompt-file", blankPrompt}, "a prompt is required"},
+		{"zero count flag", []string{"-n", "0", "fox"}, "-n must be"},
+		{"zero count config", []string{"--config", zeroCount, "fox"}, "-n must be"},
+		{"zero timeout flag", []string{"--timeout", "0", "fox"}, "--timeout must be"},
+		{"zero timeout config", []string{"--config", zeroTimeout, "fox"}, "--timeout must be"},
+		{"negative timeout", []string{"--timeout", "-1", "fox"}, "--timeout must be"},
+		{"invalid compression", []string{"--compression", "101", "fox"}, "--compression must be"},
+		{"invalid format", []string{"--format", "gif", "fox"}, "--format must be"},
+		{"mask without image", []string{"--mask", "mask.png", "fox"}, "--mask requires"},
+		{"missing image", []string{"--image", filepath.Join(dir, "missing.png"), "fox"}, "--image"},
+		{"image directory", []string{"--image", dir, "fox"}, "--image"},
+		{"missing mask", []string{"--image", emptyPrompt, "--mask", filepath.Join(dir, "missing.png"), "fox"}, "--mask"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args := append([]string{"--token-command", "exit 99"}, tt.args...)
+			code, stdout, stderr := captureRun(t, args, nil)
+			if code != exitUsage || stdout != "" || !strings.Contains(stderr, tt.want) || strings.Contains(stderr, "aimgen: token command") {
+				t.Fatalf("code = %d, stdout = %q, stderr = %q; want %q before auth", code, stdout, stderr, tt.want)
+			}
+		})
+	}
+}
+
+func TestRunOutputFormat(t *testing.T) {
+	tests := []struct {
+		name   string
+		args   []string
+		config string
+		format string
+		names  []string
+	}{
+		{"default", nil, "", "png", []string{"generated_image.png"}},
+		{"jpeg", []string{"--format", "jpeg"}, "", "jpeg", []string{"generated_image.jpeg"}},
+		{"webp", []string{"--format", "webp"}, "", "webp", []string{"generated_image.webp"}},
+		{"config jpeg", nil, "output_format = \"jpeg\"\noutput_compression = 0", "jpeg", []string{"generated_image.jpeg"}},
+		{"multiple", []string{"--format", "webp", "-n", "2"}, "", "webp", []string{"generated_image_1.webp", "generated_image_2.webp"}},
+		{"short output", []string{"--format", "jpeg", "-o", "custom.data"}, "", "jpeg", []string{"custom.data"}},
+		{"long output", []string{"--format", "webp", "--out", "custom.png"}, "", "webp", []string{"custom.png"}},
+		{"short output wins", []string{"--out", "long.png", "-o", "short.png"}, "", "png", []string{"short.png"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			if err := os.WriteFile("config.toml", []byte(tt.config), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			image := []byte("image data")
+			encoded := base64.StdEncoding.EncodeToString(image)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request generationRequest
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Errorf("decode request: %v", err)
+					http.Error(w, "bad JSON", http.StatusBadRequest)
+					return
+				}
+				if request.OutputFormat != tt.format || request.N != len(tt.names) {
+					t.Errorf("format/count = %s/%d, want %s/%d", request.OutputFormat, request.N, tt.format, len(tt.names))
+				}
+				if tt.name == "config jpeg" && request.OutputCompression != 0 {
+					t.Errorf("compression = %d, want explicit config zero", request.OutputCompression)
+				}
+				data := make([]map[string]string, len(tt.names))
+				for i := range data {
+					data[i] = map[string]string{"b64_json": encoded}
+				}
+				json.NewEncoder(w).Encode(map[string]any{"data": data})
+			}))
+			defer srv.Close()
+			args := []string{"--config", "config.toml", "--endpoint", srv.URL, "--token", "t", "--quiet"}
+			args = append(args, tt.args...)
+			args = append(args, "a fox")
+			code, stdout, stderr := captureRun(t, args, nil)
+			if code != exitOK || stdout != strings.Join(tt.names, "\n")+"\n" {
+				t.Fatalf("code = %d, stdout = %q, stderr = %q", code, stdout, stderr)
+			}
+			for _, name := range tt.names {
+				data, err := os.ReadFile(name)
+				if err != nil || string(data) != string(image) {
+					t.Errorf("read %s: data = %q, err = %v", name, data, err)
+				}
+			}
+		})
 	}
 }
 

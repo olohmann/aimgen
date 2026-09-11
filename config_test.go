@@ -1,9 +1,15 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
+	"time"
 )
 
 func noEnv(string) string { return "" }
@@ -113,6 +119,68 @@ func TestResolveConfigInvalidTOML(t *testing.T) {
 	}
 }
 
+func TestResolveConfigNumericValues(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		flags   stringFlags
+		count   int
+		comp    int
+		timeout int
+	}{
+		{"omitted", "", stringFlags{}, defaultCount, defaultCompression, defaultTimeout},
+		{"zero compression", "output_compression = 0", stringFlags{}, defaultCount, 0, defaultTimeout},
+		{"zero count", "n = 0", stringFlags{}, 0, defaultCompression, defaultTimeout},
+		{"zero timeout", "timeout_seconds = 0", stringFlags{}, defaultCount, defaultCompression, 0},
+		{"flag overrides file zero", "output_compression = 0", stringFlags{compression: 75, compSet: true}, defaultCount, 75, defaultTimeout},
+		{"flag zero overrides file", "output_compression = 75", stringFlags{compression: 0, compSet: true}, defaultCount, 0, defaultTimeout},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.toml")
+			if err := os.WriteFile(path, []byte(tt.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := resolveConfig(path, tt.flags, noEnv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Count != tt.count || cfg.Compression != tt.comp || cfg.Timeout != tt.timeout {
+				t.Errorf("count/compression/timeout = %d/%d/%d, want %d/%d/%d",
+					cfg.Count, cfg.Compression, cfg.Timeout, tt.count, tt.comp, tt.timeout)
+			}
+		})
+	}
+}
+
+func TestValidateConfig(t *testing.T) {
+	tests := []struct {
+		name    string
+		change  func(*Config)
+		wantErr bool
+	}{
+		{"defaults", func(c *Config) {}, false},
+		{"zero compression", func(c *Config) { c.Compression = 0 }, false},
+		{"jpeg", func(c *Config) { c.Format = "jpeg" }, false},
+		{"webp", func(c *Config) { c.Format = "webp" }, false},
+		{"zero count", func(c *Config) { c.Count = 0 }, true},
+		{"negative compression", func(c *Config) { c.Compression = -1 }, true},
+		{"excess compression", func(c *Config) { c.Compression = 101 }, true},
+		{"unknown format", func(c *Config) { c.Format = "gif" }, true},
+		{"zero timeout", func(c *Config) { c.Timeout = 0 }, true},
+		{"negative timeout", func(c *Config) { c.Timeout = -1 }, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := defaultConfig()
+			tt.change(&cfg)
+			if err := validateConfig(cfg); (err != nil) != tt.wantErr {
+				t.Errorf("validateConfig() = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestWriteSampleConfig(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sub", "config.toml")
@@ -166,7 +234,7 @@ func TestResolveTokenExplicitWins(t *testing.T) {
 }
 
 func TestResolveTokenFromCommand(t *testing.T) {
-	tok, err := resolveToken(Config{TokenCommand: "echo '  cmd-token  '"})
+	tok, err := resolveToken(Config{TokenCommand: "echo cmd-token   ", Timeout: defaultTimeout})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -186,14 +254,139 @@ func TestResolveTokenNoneSet(t *testing.T) {
 }
 
 func TestResolveTokenCommandFailure(t *testing.T) {
-	if _, err := resolveToken(Config{TokenCommand: "exit 1"}); err == nil {
+	if _, err := resolveToken(Config{TokenCommand: "exit 1", Timeout: defaultTimeout}); err == nil {
 		t.Fatal("expected error from failing command, got nil")
 	}
 }
 
 func TestResolveTokenCommandEmptyOutput(t *testing.T) {
-	if _, err := resolveToken(Config{TokenCommand: "true"}); err == nil {
-		t.Fatal("expected error for empty output, got nil")
+	_, err := resolveToken(Config{TokenCommand: "exit 0", Timeout: defaultTimeout})
+	if err == nil || !strings.Contains(err.Error(), "produced no output") {
+		t.Fatalf("expected empty-output error, got %v", err)
+	}
+}
+
+func tokenHelperCommand(t *testing.T, mode string) string {
+	t.Helper()
+	t.Setenv("AIMGEN_TEST_TOKEN_HELPER", mode)
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		return `"` + executable + `" -test.run=^TestTokenCommandHelperProcess$`
+	}
+	return "'" + strings.ReplaceAll(executable, "'", "'\\''") + "' -test.run=^TestTokenCommandHelperProcess$"
+}
+
+func TestTokenCommandHelperProcess(t *testing.T) {
+	switch os.Getenv("AIMGEN_TEST_TOKEN_HELPER") {
+	case "":
+		return
+	case "sleep":
+		time.Sleep(30 * time.Second)
+	case "delayed marker":
+		if err := os.WriteFile(os.Getenv("AIMGEN_TEST_TOKEN_READY"), nil, 0o600); err != nil {
+			os.Exit(2)
+		}
+		time.Sleep(2 * time.Second)
+		if err := os.WriteFile(os.Getenv("AIMGEN_TEST_TOKEN_FINISHED"), nil, 0o600); err != nil {
+			os.Exit(2)
+		}
+	case "failure":
+		fmt.Fprintln(os.Stderr, "test token command error")
+		os.Exit(7)
+	case "token":
+		fmt.Print(" \tcmd-token\r\n")
+	default:
+		os.Exit(2)
+	}
+	os.Exit(0)
+}
+
+func TestRunTokenCommand(t *testing.T) {
+	t.Run("trimmed output", func(t *testing.T) {
+		token, err := runTokenCommand(t.Context(), tokenHelperCommand(t, "token"))
+		if err != nil || token != "cmd-token" {
+			t.Fatalf("token = %q, err = %v", token, err)
+		}
+	})
+	t.Run("stderr preserved", func(t *testing.T) {
+		_, err := runTokenCommand(t.Context(), tokenHelperCommand(t, "failure"))
+		if err == nil || !strings.Contains(err.Error(), "test token command error") {
+			t.Fatalf("expected stderr in command failure, got %v", err)
+		}
+	})
+	t.Run("canceled context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		token, err := runTokenCommand(ctx, "echo should-not-run")
+		if token != "" || !errors.Is(err, context.Canceled) {
+			t.Fatalf("token = %q, err = %v; want canceled context", token, err)
+		}
+	})
+}
+
+func TestResolveTokenCommandTimeout(t *testing.T) {
+	command := tokenHelperCommand(t, "sleep")
+	start := time.Now()
+	token, err := resolveToken(Config{TokenCommand: command, Timeout: 1})
+	if token != "" || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("token = %q, err = %v; want deadline exceeded", token, err)
+	}
+	if elapsed := time.Since(start); elapsed > 4*time.Second {
+		t.Errorf("token command took %s despite a 1s timeout", elapsed)
+	}
+}
+
+func TestRunTokenCommandCancelsChildren(t *testing.T) {
+	dir := t.TempDir()
+	ready := filepath.Join(dir, "ready")
+	finished := filepath.Join(dir, "finished")
+	t.Setenv("AIMGEN_TEST_TOKEN_READY", ready)
+	t.Setenv("AIMGEN_TEST_TOKEN_FINISHED", finished)
+	command := tokenHelperCommand(t, "delayed marker")
+	// A trailing command keeps the shell alive while its child runs.
+	if runtime.GOOS == "windows" {
+		command += " & exit 0"
+	} else {
+		command += "; exit 0"
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := runTokenCommand(ctx, command)
+		done <- err
+	}()
+
+	deadline := time.After(5 * time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		} else if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("command exited before its child started: %v", err)
+		case <-deadline:
+			t.Fatal("token command child did not start")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected cancellation, got %v", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("cancellation did not stop the token command")
+	}
+	time.Sleep(2100 * time.Millisecond)
+	if _, err := os.Stat(finished); !os.IsNotExist(err) {
+		t.Fatalf("child continued after cancellation: marker stat = %v", err)
 	}
 }
 

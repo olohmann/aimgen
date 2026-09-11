@@ -49,13 +49,18 @@ stop all processing and present the error to the user.
 aimgen [flags] "<prompt>"
 ```
 
-The prompt is a positional argument (or `--prompt "…"`). On success, the written
-file path(s) are printed to stdout.
+The prompt is a positional argument, `--prompt "…"`, or `--prompt-file <path>`
+for a text file. `--prompt-file` cannot be combined with either inline form.
+The file must contain non-whitespace text; outer whitespace is trimmed and
+internal line breaks are preserved. On success, written file path(s) are
+printed to stdout.
 
 ## Key flags
 
-- `-o, --out <path>` — output file stem (default `generated_image.png`). With
-  `-n > 1`, files become `<stem>_1.png`, `<stem>_2.png`, …
+- `-o, --out <path>` — output file stem (default `generated_image.<format>`,
+  e.g. `generated_image.png` or `generated_image.jpeg`). Explicit paths are
+  unchanged. With `-n > 1`, files become `<stem>_1.png`, `<stem>_2.png`, …
+- `--prompt-file <path>` — read a generation or editing prompt from a text file.
 - `--image <path>` — edit an existing image instead of generating from scratch.
   Repeat `--image` to pass multiple source images (e.g. combine/reference).
   When set, aimgen calls the edits endpoint.
@@ -65,6 +70,8 @@ file path(s) are printed to stdout.
 - `--size <WxH>` — e.g. `1024x1024`, `1024x1536`, `1536x1024`, must be dividable by 16.
 - `--format <png|jpeg|webp>`, `--compression <0-100>`.
 - `--model <name>` — defaults to `gpt-image-2`.
+- `--timeout <seconds>` — positive timeout applied separately to token commands
+  and HTTP requests (default 120 seconds each).
 - `--quiet` — disable the spinner (use when capturing output non-interactively).
 - `--verbose` — print a redacted request/response summary for debugging.
 

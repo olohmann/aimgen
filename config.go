@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 )
@@ -22,7 +24,7 @@ const (
 	defaultAPIPath     = "/openai/v1/images/generations"
 	defaultEditPath    = "/openai/v1/images/edits"
 	defaultTimeout     = 120
-	defaultOutput      = "generated_image.png"
+	defaultOutputStem  = "generated_image"
 )
 
 // Config holds the fully-resolved settings used to perform a generation.
@@ -77,10 +79,10 @@ func defaultConfigPath() (string, error) {
 	return filepath.Join(base, "aimgen", "config.toml"), nil
 }
 
-// loadFileConfig reads and decodes a TOML config file. A missing file is not an
-// error: it returns an empty Config and found=false.
+// loadFileConfig decodes over defaults so omitted numbers and explicit zeros
+// remain distinct. A missing file returns an empty Config and found=false.
 func loadFileConfig(path string) (Config, bool, error) {
-	var c Config
+	c := defaultConfig()
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -177,6 +179,25 @@ func resolveConfig(path string, flags stringFlags, env func(string) string) (Con
 	return c, nil
 }
 
+func validateConfig(c Config) error {
+	if c.Count < 1 {
+		return fmt.Errorf("-n must be at least 1")
+	}
+	if c.Compression < 0 || c.Compression > 100 {
+		return fmt.Errorf("--compression must be between 0 and 100")
+	}
+	switch c.Format {
+	case "png", "jpeg", "webp":
+	default:
+		return fmt.Errorf("--format must be png, jpeg, or webp")
+	}
+	const maxTimeoutSeconds = int64((1<<63 - 1) / time.Second)
+	if c.Timeout < 1 || int64(c.Timeout) > maxTimeoutSeconds {
+		return fmt.Errorf("--timeout must be between 1 and %d seconds", maxTimeoutSeconds)
+	}
+	return nil
+}
+
 // resolveToken returns the bearer token to use. An explicitly-provided token
 // (flag/env/file) takes precedence. Otherwise, if a token command is set, it is
 // executed via the shell and its trimmed stdout is used as the token.
@@ -187,13 +208,21 @@ func resolveToken(c Config) (string, error) {
 	if c.TokenCommand == "" {
 		return "", nil
 	}
-	return runTokenCommand(c.TokenCommand)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(c.Timeout)*time.Second)
+	defer cancel()
+	return runTokenCommand(ctx, c.TokenCommand)
 }
 
 // runTokenCommand executes cmd via the shell and returns its trimmed stdout.
-func runTokenCommand(cmd string) (string, error) {
-	out, err := exec.Command("sh", "-c", cmd).Output()
+func runTokenCommand(ctx context.Context, cmd string) (string, error) {
+	command := newTokenCommand(ctx, cmd)
+	// Bound pipe draining even if a descendant retains stdout or stderr.
+	command.WaitDelay = time.Second
+	out, err := command.Output()
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("token command canceled or timed out: %w", errors.Join(ctx.Err(), err))
+		}
 		var ee *exec.ExitError
 		if errors.As(err, &ee) && len(ee.Stderr) > 0 {
 			return "", fmt.Errorf("token command failed: %w: %s", err, strings.TrimSpace(string(ee.Stderr)))
@@ -207,7 +236,7 @@ func runTokenCommand(cmd string) (string, error) {
 	return token, nil
 }
 
-// applyFileOverrides overlays non-empty values from a decoded file config.
+// applyFileOverrides overlays a file config decoded over built-in defaults.
 func applyFileOverrides(c *Config, f Config) {
 	if f.Endpoint != "" {
 		c.Endpoint = f.Endpoint
@@ -227,21 +256,15 @@ func applyFileOverrides(c *Config, f Config) {
 	if f.Format != "" {
 		c.Format = f.Format
 	}
-	if f.Count != 0 {
-		c.Count = f.Count
-	}
-	if f.Compression != 0 {
-		c.Compression = f.Compression
-	}
+	c.Count = f.Count
+	c.Compression = f.Compression
 	if f.APIPath != "" {
 		c.APIPath = f.APIPath
 	}
 	if f.EditPath != "" {
 		c.EditPath = f.EditPath
 	}
-	if f.Timeout != 0 {
-		c.Timeout = f.Timeout
-	}
+	c.Timeout = f.Timeout
 }
 
 // sampleConfig is the commented template written by --init-config.
@@ -254,8 +277,9 @@ endpoint = "` + defaultEndpoint + `"
 # Bearer token. Discouraged here; prefer the AZURE_AI_TOKEN env var or --token.
 # token = "your-token"
 
-# Shell command that prints the bearer token to stdout. Executed when no token
-# is set directly (via token/--token/AZURE_AI_TOKEN). Keeps secrets out of the
+# Shell command (sh on Unix, cmd.exe on Windows) that prints the bearer token
+# to stdout. Executed when no token is set directly
+# (via token/--token/AZURE_AI_TOKEN). Keeps secrets out of the
 # config and lets you delegate to tools like the Azure CLI.
 # Env: AZURE_AI_TOKEN_COMMAND, flag: --token-command
 # token_command = "az account get-access-token --resource https://ai.azure.com --query accessToken -o tsv"
@@ -281,7 +305,7 @@ api_path = "` + defaultAPIPath + `"
 # Request path for image edits (used when --image is provided).
 edit_api_path = "` + defaultEditPath + `"
 
-# HTTP timeout in seconds.
+# Timeout in seconds, applied separately to token commands and HTTP requests.
 timeout_seconds = 120
 `
 
