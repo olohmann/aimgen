@@ -26,8 +26,8 @@ Then ask your agent for an image and it runs `aimgen` for you.
 
 > **Version note:** The v0.10.0 release overwrites existing outputs without
 > warning and does not support `--force`. Until a newer release is published,
-> use `go install github.com/olohmann/aimgen@main` or build from a clone to get
-> the overwrite protection described below.
+> [build from a clone](#build-from-source) of `main` to get the overwrite
+> protection described below.
 
 ### Install the binary
 
