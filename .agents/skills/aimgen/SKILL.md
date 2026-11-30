@@ -60,6 +60,9 @@ printed to stdout.
 - `-o, --out <path>` — output file stem (default `generated_image.<format>`,
   e.g. `generated_image.png` or `generated_image.jpeg`). Explicit paths are
   unchanged. With `-n > 1`, files become `<stem>_1.png`, `<stem>_2.png`, …
+  Choose paths that do not exist unless the user explicitly permits overwriting;
+  older releases overwrite without warning.
+- `--force` — allow overwrites in builds that support it; check `aimgen --help`.
 - `--prompt-file <path>` — read a generation or editing prompt from a text file.
 - `--image <path>` — edit an existing image instead of generating from scratch.
   Repeat `--image` to pass multiple source images (e.g. combine/reference).

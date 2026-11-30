@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -358,6 +359,130 @@ func TestRunOutputFormat(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRunExistingOutputBeforeAuthentication(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		count      int
+		collision  int
+		tokenFlags []string
+	}{
+		{"single", 1, 0, []string{"--token", "t"}},
+		{"multiple", 2, 1, []string{"--token-command", "exit 99"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			requests := make(chan struct{}, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests <- struct{}{}
+				http.Error(w, "unexpected request", http.StatusInternalServerError)
+			}))
+			defer srv.Close()
+
+			stem := filepath.Join(t.TempDir(), "out.png")
+			names := outputNames(stem, tt.count)
+			if err := os.WriteFile(names[tt.collision], []byte("existing"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"--endpoint", srv.URL, "--quiet", "-o", stem}
+			args = append(args, tt.tokenFlags...)
+			if tt.count > 1 {
+				args = append(args, "-n", "2")
+			}
+			args = append(args, "a fox")
+			code, stdout, stderr := captureRun(t, args, nil)
+			if code != exitUsage || stdout != "" || !strings.Contains(stderr, names[tt.collision]) ||
+				!strings.Contains(stderr, "--force") || strings.Contains(stderr, "token command") {
+				t.Fatalf("code = %d, stdout = %q, stderr = %q", code, stdout, stderr)
+			}
+			select {
+			case <-requests:
+				t.Fatal("API request made for an existing output")
+			default:
+			}
+			if data, err := os.ReadFile(names[tt.collision]); err != nil || string(data) != "existing" {
+				t.Fatalf("existing output changed: data = %q, err = %v", data, err)
+			}
+			if tt.count > 1 {
+				if _, err := os.Lstat(names[0]); !os.IsNotExist(err) {
+					t.Fatalf("first output should not have been created: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestRunUnexpectedResponseCountCollision(t *testing.T) {
+	encoded := base64.StdEncoding.EncodeToString([]byte("image"))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]string{{"b64_json": encoded}, {"b64_json": encoded}},
+		})
+	}))
+	defer srv.Close()
+
+	stem := filepath.Join(t.TempDir(), "out.png")
+	names := outputNames(stem, 2)
+	if err := os.WriteFile(names[1], []byte("existing"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--endpoint", srv.URL, "--token", "t", "--quiet", "-o", stem, "a fox"}
+	code, stdout, stderr := captureRun(t, args, nil)
+	if code != exitAPIError || stdout != "" || !strings.Contains(stderr, names[1]) || !strings.Contains(stderr, "--force") {
+		t.Fatalf("code = %d, stdout = %q, stderr = %q", code, stdout, stderr)
+	}
+	if _, err := os.Lstat(names[0]); !os.IsNotExist(err) {
+		t.Fatalf("first output should not have been created: %v", err)
+	}
+	if data, err := os.ReadFile(names[1]); err != nil || string(data) != "existing" {
+		t.Fatalf("existing output changed: data = %q, err = %v", data, err)
+	}
+}
+
+func TestRunLargeCountCollision(t *testing.T) {
+	dir := t.TempDir()
+	stem := filepath.Join(dir, "out.png")
+	path := filepath.Join(dir, "out_1.png")
+	if err := os.WriteFile(path, []byte("existing"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	maxCount := strconv.Itoa(int(^uint(0) >> 1))
+	args := []string{"--token-command", "exit 99", "-n", maxCount, "-o", stem, "a fox"}
+	code, stdout, stderr := captureRun(t, args, nil)
+	if code != exitUsage || stdout != "" || !strings.Contains(stderr, path) || !strings.Contains(stderr, "--force") {
+		t.Fatalf("code = %d, stdout = %q, stderr = %q", code, stdout, stderr)
+	}
+}
+
+func TestRunEditSameOutputRequiresForce(t *testing.T) {
+	encoded := base64.StdEncoding.EncodeToString([]byte("edited"))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]string{{"b64_json": encoded}},
+		})
+	}))
+	defer srv.Close()
+
+	path := filepath.Join(t.TempDir(), "image.png")
+	if err := os.WriteFile(path, []byte("original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--endpoint", srv.URL, "--token", "t", "--quiet", "--image", path, "-o", path}
+	code, stdout, stderr := captureRun(t, append(args, "make it blue"), nil)
+	if code != exitUsage || stdout != "" || !strings.Contains(stderr, "--force") {
+		t.Fatalf("without force: code = %d, stdout = %q, stderr = %q", code, stdout, stderr)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "original" {
+		t.Fatalf("input changed: data = %q, err = %v", data, err)
+	}
+
+	code, stdout, stderr = captureRun(t, append(args, "--force", "make it blue"), nil)
+	if code != exitOK || strings.TrimSpace(stdout) != path {
+		t.Fatalf("with force: code = %d, stdout = %q, stderr = %q", code, stdout, stderr)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "edited" {
+		t.Fatalf("forced output: data = %q, err = %v", data, err)
 	}
 }
 

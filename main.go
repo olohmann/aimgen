@@ -44,6 +44,7 @@ Flags:
   --compression int     Output compression (0-100)
   -o, --out string      Output path stem (index suffix added when n>1)
                         Default: generated_image.<format>
+  --force               Overwrite existing output files
   --timeout int         Timeout in seconds for each token command and HTTP request
   --config string       Path to config file
   --init-config         Write a commented sample config and exit
@@ -88,6 +89,7 @@ func run(args []string, stdout, stderr *os.File) int {
 		compression  = fs.Int("compression", 0, "")
 		outLong      = fs.String("out", "", "")
 		outShort     = fs.String("o", "", "")
+		force        = fs.Bool("force", false, "")
 		timeout      = fs.Int("timeout", 0, "")
 		configPath   = fs.String("config", "", "")
 		initConfig   = fs.Bool("init-config", false, "")
@@ -207,6 +209,14 @@ func run(args []string, stdout, stderr *os.File) int {
 	}
 	editing := len(images) > 0
 
+	outStem := firstNonEmpty(*outShort, *outLong, defaultOutputStem+"."+cfg.Format)
+	if !*force {
+		if err := checkOutputPaths(outStem, cfg.Count); err != nil {
+			fmt.Fprintf(stderr, "aimgen: %v\n", err)
+			return exitUsage
+		}
+	}
+
 	resolvedToken, err := resolveToken(cfg)
 	if err != nil {
 		fmt.Fprintf(stderr, "aimgen: %v\n", err)
@@ -217,8 +227,6 @@ func run(args []string, stdout, stderr *os.File) int {
 		fmt.Fprintln(stderr, "aimgen: no token provided (use --token, $AZURE_AI_TOKEN, --token-command, or config)")
 		return exitUsage
 	}
-
-	outStem := firstNonEmpty(*outShort, *outLong, defaultOutputStem+"."+cfg.Format)
 
 	if *verbose {
 		logVerbose(stderr, cfg, prompt, outStem, images, *mask)
@@ -258,7 +266,7 @@ func run(args []string, stdout, stderr *os.File) int {
 		return exitAPIError
 	}
 
-	paths, err := writeImages(outStem, results)
+	paths, err := writeImages(outStem, results, *force)
 	if err != nil {
 		fmt.Fprintf(stderr, "aimgen: %v\n", err)
 		return exitAPIError

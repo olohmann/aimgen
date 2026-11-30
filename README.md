@@ -24,6 +24,11 @@ Then ask your agent for an image and it runs `aimgen` for you.
 
 ## 1. Prerequisites
 
+> **Version note:** The v0.10.0 release overwrites existing outputs without
+> warning and does not support `--force`. Until a newer release is published,
+> use `go install github.com/olohmann/aimgen@main` or build from a clone to get
+> the overwrite protection described below.
+
 ### Install the binary
 
 The skill just shells out to an `aimgen` binary on your `PATH`. Pick whichever
@@ -55,7 +60,7 @@ shasum -a 256 -c checksums.txt      # use sha256sum -c on Linux
 Have the GitHub CLI? `gh release download v0.10.0 -R olohmann/aimgen` fetches all
 the assets at once.
 
-**Option B — Build with Go (1.25+).** The only external dependency is
+**Option B — Build with Go (1.27+).** The only external dependency is
 [`BurntSushi/toml`](https://github.com/BurntSushi/toml); everything else is
 standard library.
 
@@ -239,15 +244,19 @@ Other flags: `--prompt` (alternative to the positional arg), `--prompt-file`
 (read the prompt text from a file instead; mutually exclusive with
 `--prompt`/positional args), `--image`
 (repeatable; edit an existing image), `--mask` (inpainting mask, requires
-`--image`), `--quiet` (no spinner), `--verbose` (redacted request/response
-summary), `--init-config`, `--version` (print version and exit), `--help`. With
+`--image`), `--force` (overwrite existing outputs), `--quiet` (no spinner),
+`--verbose` (redacted request/response summary), `--init-config`, `--version`
+(print version and exit), `--help`. With
 `-n > 1`, output files become `<stem>_1.png`, `<stem>_2.png`, … The request paths
 are configurable in the TOML config via `api_path` (generation) and
 `edit_api_path` (edits). Run `aimgen --help` for the authoritative flag list.
 
 The default output extension follows the selected format (`.png`, `.jpeg`, or
 `.webp`), including when the format comes from the config file. Explicit `-o` or
-`--out` paths are used unchanged. Numeric config values preserve explicit zero:
+`--out` paths are used unchanged. Expected output paths are checked before
+authentication and the API request, and actual paths are checked again before
+writing. Pass `--force` to overwrite existing files. Numeric config values
+preserve explicit zero:
 `output_compression = 0` is valid, while `n = 0` and `timeout_seconds = 0` are
 usage errors. Compression must be 0–100; count and timeout must be positive.
 

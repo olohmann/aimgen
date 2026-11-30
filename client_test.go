@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -152,7 +153,7 @@ func TestWriteImages(t *testing.T) {
 	stem := filepath.Join(dir, "out.png")
 	images := [][]byte{[]byte("one"), []byte("two")}
 
-	paths, err := writeImages(stem, images)
+	paths, err := writeImages(stem, images, false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -167,6 +168,77 @@ func TestWriteImages(t *testing.T) {
 		if string(data) != string(images[i]) {
 			t.Errorf("file %s content mismatch", p)
 		}
+	}
+}
+
+func TestWriteImagesExistingOutput(t *testing.T) {
+	stem := filepath.Join(t.TempDir(), "out.png")
+	names := outputNames(stem, 2)
+	images := [][]byte{[]byte("one"), []byte("two")}
+	if err := os.WriteFile(names[1], []byte("existing"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := writeImages(stem, images, false); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("expected overwrite error, got %v", err)
+	}
+	if _, err := os.Lstat(names[0]); !os.IsNotExist(err) {
+		t.Fatalf("first output should not have been created: %v", err)
+	}
+	if data, err := os.ReadFile(names[1]); err != nil || string(data) != "existing" {
+		t.Fatalf("existing output changed: data = %q, err = %v", data, err)
+	}
+
+	paths, err := writeImages(stem, images, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) != len(images) {
+		t.Fatalf("got %d paths, want %d", len(paths), len(images))
+	}
+	for i, path := range paths {
+		if data, err := os.ReadFile(path); err != nil || string(data) != string(images[i]) {
+			t.Errorf("forced output %s: data = %q, err = %v", path, data, err)
+		}
+	}
+}
+
+func TestWriteImageCreatedAfterPreflight(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "out.png")
+	if err := checkOutputPaths(path, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("existing"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := writeImage(path, []byte("new"), false); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("expected exclusive creation to fail, got %v", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "existing" {
+		t.Fatalf("existing output changed: data = %q, err = %v", data, err)
+	}
+}
+
+func TestWriteImagesDanglingSymlink(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "out.png")
+	target := filepath.Join(dir, "missing.png")
+	if err := os.Symlink(target, path); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unavailable: %v", err)
+		}
+		t.Fatal(err)
+	}
+
+	if _, err := writeImages(path, [][]byte{[]byte("new")}, false); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("expected symlink collision, got %v", err)
+	}
+	if _, err := os.Lstat(path); err != nil {
+		t.Fatalf("symlink changed: %v", err)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("symlink target should not have been created: %v", err)
 	}
 }
 

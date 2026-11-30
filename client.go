@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -249,21 +250,70 @@ func outputNames(stem string, count int) []string {
 	if count <= 1 {
 		return []string{stem}
 	}
-	ext := filepath.Ext(stem)
-	base := strings.TrimSuffix(stem, ext)
 	names := make([]string, count)
-	for i := 0; i < count; i++ {
-		names[i] = fmt.Sprintf("%s_%d%s", base, i+1, ext)
+	for i := range names {
+		names[i] = outputName(stem, count, i)
 	}
 	return names
 }
 
+func outputName(stem string, count, index int) string {
+	if count <= 1 {
+		return stem
+	}
+	ext := filepath.Ext(stem)
+	return fmt.Sprintf("%s_%d%s", strings.TrimSuffix(stem, ext), index+1, ext)
+}
+
+func outputExistsError(name string) error {
+	return fmt.Errorf("output %s already exists (use --force to overwrite)", name)
+}
+
+func checkOutputPaths(stem string, count int) error {
+	for i := 0; i < count; i++ {
+		name := outputName(stem, count, i)
+		if _, err := os.Lstat(name); err == nil {
+			return outputExistsError(name)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("checking output %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func writeImage(name string, image []byte, force bool) error {
+	flags := os.O_WRONLY | os.O_CREATE
+	if force {
+		flags |= os.O_TRUNC
+	} else {
+		flags |= os.O_EXCL
+	}
+	f, err := os.OpenFile(name, flags, 0o644)
+	if err != nil {
+		if !force && errors.Is(err, os.ErrExist) {
+			return outputExistsError(name)
+		}
+		return fmt.Errorf("writing %s: %w", name, err)
+	}
+	_, writeErr := f.Write(image)
+	closeErr := f.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		return fmt.Errorf("writing %s: %w", name, err)
+	}
+	return nil
+}
+
 // writeImages writes each image to a derived filename and returns the paths.
-func writeImages(stem string, images [][]byte) ([]string, error) {
+func writeImages(stem string, images [][]byte, force bool) ([]string, error) {
 	names := outputNames(stem, len(images))
+	if !force {
+		if err := checkOutputPaths(stem, len(images)); err != nil {
+			return nil, err
+		}
+	}
 	for i, img := range images {
-		if err := os.WriteFile(names[i], img, 0o644); err != nil {
-			return nil, fmt.Errorf("writing %s: %w", names[i], err)
+		if err := writeImage(names[i], img, force); err != nil {
+			return nil, err
 		}
 	}
 	return names, nil

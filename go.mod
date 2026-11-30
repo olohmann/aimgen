@@ -1,5 +1,5 @@
 module github.com/olohmann/aimgen
 
-go 1.25.9
+go 1.27.0
 
 require github.com/BurntSushi/toml v1.6.0
