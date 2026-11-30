@@ -1,4 +1,4 @@
 name: aimgen
-version: 0.10.0
+version: 0.11.0
 description: Generate, edit, and iteratively refine images via the Azure AI Foundry images endpoint.
 license: MIT

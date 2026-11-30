@@ -13,7 +13,7 @@ endif
 # Version metadata, derived from git and injected at build time. A dirty working
 # tree gets a "-dirty" suffix automatically; an untagged tree falls back to the
 # dev version. Override VERSION on the command line or in CI as needed.
-GIT_VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.10.0-dev)
+GIT_VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo 0.11.0-dev)
 VERSION     ?= $(patsubst v%,%,$(GIT_VERSION))
 COMMIT      := $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 DATE        := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)

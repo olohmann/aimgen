@@ -24,10 +24,8 @@ Then ask your agent for an image and it runs `aimgen` for you.
 
 ## 1. Prerequisites
 
-> **Version note:** The v0.10.0 release overwrites existing outputs without
-> warning and does not support `--force`. Until a newer release is published,
-> [build from a clone](#build-from-source) of `main` to get the overwrite
-> protection described below.
+> **Version note:** v0.10.0 and older overwrite existing outputs without warning
+> and do not support `--force`. Use v0.11.0 or later for overwrite protection.
 
 ### Install the binary
 
@@ -41,7 +39,7 @@ extract it, and put `aimgen` on your `PATH`:
 
 ```bash
 # macOS / Linux — set OS to "darwin" or "linux" and ARCH to "amd64" or "arm64"
-VER=0.10.0 OS=darwin ARCH=arm64
+VER=0.11.0 OS=darwin ARCH=arm64
 curl -sSL -o aimgen.tar.gz \
   "https://github.com/olohmann/aimgen/releases/download/v${VER}/aimgen_${VER}_${OS}_${ARCH}.tar.gz"
 tar -xzf aimgen.tar.gz
@@ -57,7 +55,7 @@ unzip it, and move `aimgen.exe` somewhere on your `PATH`. Every release also shi
 shasum -a 256 -c checksums.txt      # use sha256sum -c on Linux
 ```
 
-Have the GitHub CLI? `gh release download v0.10.0 -R olohmann/aimgen` fetches all
+Have the GitHub CLI? `gh release download v0.11.0 -R olohmann/aimgen` fetches all
 the assets at once.
 
 **Option B — Build with Go (1.27+).** The only external dependency is
