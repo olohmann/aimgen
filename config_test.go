@@ -32,8 +32,8 @@ func TestResolveConfigDefaults(t *testing.T) {
 	if cfg.Count != defaultCount {
 		t.Errorf("count = %d, want %d", cfg.Count, defaultCount)
 	}
-	if cfg.APIPath != defaultAPIPath {
-		t.Errorf("api_path = %q, want %q", cfg.APIPath, defaultAPIPath)
+	if cfg.Transparent {
+		t.Error("transparent should default to false")
 	}
 	if cfg.Timeout != defaultTimeout {
 		t.Errorf("timeout = %d, want %d", cfg.Timeout, defaultTimeout)
@@ -46,9 +46,13 @@ func TestResolveConfigPrecedence(t *testing.T) {
 	fileContent := `
 endpoint = "https://file.example"
 model = "file-model"
-size = "512x512"
+size = "1536x1024"
 n = 2
 timeout_seconds = 30
+transparent = true
+# Keys from older releases are ignored.
+output_format = "jpeg"
+api_path = "/openai/v1/images/generations"
 `
 	if err := os.WriteFile(path, []byte(fileContent), 0o644); err != nil {
 		t.Fatal(err)
@@ -84,7 +88,7 @@ timeout_seconds = 30
 		t.Errorf("token = %q, want env-token", cfg.Token)
 	}
 	// file value where no env/flag
-	if cfg.Size != "512x512" {
+	if cfg.Size != "1536x1024" {
 		t.Errorf("size = %q, want file value", cfg.Size)
 	}
 	// flag numeric beats file
@@ -95,9 +99,8 @@ timeout_seconds = 30
 	if cfg.Timeout != 30 {
 		t.Errorf("timeout = %d, want 30", cfg.Timeout)
 	}
-	// default where nothing set
-	if cfg.Compression != defaultCompression {
-		t.Errorf("compression = %d, want default", cfg.Compression)
+	if !cfg.Transparent {
+		t.Error("transparent = false, want file value true")
 	}
 }
 
@@ -125,15 +128,13 @@ func TestResolveConfigNumericValues(t *testing.T) {
 		content string
 		flags   stringFlags
 		count   int
-		comp    int
 		timeout int
 	}{
-		{"omitted", "", stringFlags{}, defaultCount, defaultCompression, defaultTimeout},
-		{"zero compression", "output_compression = 0", stringFlags{}, defaultCount, 0, defaultTimeout},
-		{"zero count", "n = 0", stringFlags{}, 0, defaultCompression, defaultTimeout},
-		{"zero timeout", "timeout_seconds = 0", stringFlags{}, defaultCount, defaultCompression, 0},
-		{"flag overrides file zero", "output_compression = 0", stringFlags{compression: 75, compSet: true}, defaultCount, 75, defaultTimeout},
-		{"flag zero overrides file", "output_compression = 75", stringFlags{compression: 0, compSet: true}, defaultCount, 0, defaultTimeout},
+		{"omitted", "", stringFlags{}, defaultCount, defaultTimeout},
+		{"zero count", "n = 0", stringFlags{}, 0, defaultTimeout},
+		{"zero timeout", "timeout_seconds = 0", stringFlags{}, defaultCount, 0},
+		{"flag overrides file zero", "n = 0", stringFlags{count: 3, countSet: true}, 3, defaultTimeout},
+		{"flag zero overrides file", "n = 3", stringFlags{count: 0, countSet: true}, 0, defaultTimeout},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -145,9 +146,8 @@ func TestResolveConfigNumericValues(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cfg.Count != tt.count || cfg.Compression != tt.comp || cfg.Timeout != tt.timeout {
-				t.Errorf("count/compression/timeout = %d/%d/%d, want %d/%d/%d",
-					cfg.Count, cfg.Compression, cfg.Timeout, tt.count, tt.comp, tt.timeout)
+			if cfg.Count != tt.count || cfg.Timeout != tt.timeout {
+				t.Errorf("count/timeout = %d/%d, want %d/%d", cfg.Count, cfg.Timeout, tt.count, tt.timeout)
 			}
 		})
 	}
@@ -160,13 +160,13 @@ func TestValidateConfig(t *testing.T) {
 		wantErr bool
 	}{
 		{"defaults", func(c *Config) {}, false},
-		{"zero compression", func(c *Config) { c.Compression = 0 }, false},
-		{"jpeg", func(c *Config) { c.Format = "jpeg" }, false},
-		{"webp", func(c *Config) { c.Format = "webp" }, false},
+		{"max square", func(c *Config) { c.Size = "2048x2048" }, false},
+		{"wide banner", func(c *Config) { c.Size = "3072x1024" }, false},
+		{"minimum", func(c *Config) { c.Size = "768x768" }, false},
 		{"zero count", func(c *Config) { c.Count = 0 }, true},
-		{"negative compression", func(c *Config) { c.Compression = -1 }, true},
-		{"excess compression", func(c *Config) { c.Compression = 101 }, true},
-		{"unknown format", func(c *Config) { c.Format = "gif" }, true},
+		{"side too small", func(c *Config) { c.Size = "512x512" }, true},
+		{"area too large", func(c *Config) { c.Size = "2048x2064" }, true},
+		{"malformed size", func(c *Config) { c.Size = "large" }, true},
 		{"zero timeout", func(c *Config) { c.Timeout = 0 }, true},
 		{"negative timeout", func(c *Config) { c.Timeout = -1 }, true},
 	}
@@ -423,5 +423,30 @@ func TestResolveConfigTokenCommandPrecedence(t *testing.T) {
 	}
 	if cfg.TokenCommand != "echo flag-cmd" {
 		t.Errorf("token_command = %q, want flag value", cfg.TokenCommand)
+	}
+}
+
+func TestResolveConfigTransparentFlagOverridesFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte("transparent = true"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name  string
+		flags stringFlags
+		want  bool
+	}{
+		{"file value", stringFlags{}, true},
+		{"flag false wins", stringFlags{transparent: false, transpSet: true}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := resolveConfig(path, tt.flags, noEnv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.Transparent != tt.want {
+				t.Errorf("transparent = %v, want %v", cfg.Transparent, tt.want)
+			}
+		})
 	}
 }

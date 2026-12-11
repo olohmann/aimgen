@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,16 +16,21 @@ import (
 
 // Built-in defaults. Lowest precedence in the resolution chain.
 const (
-	defaultEndpoint    = "https://YOUR_RESOURCE.services.ai.azure.com"
-	defaultModel       = "gpt-image-2"
-	defaultSize        = "1024x1024"
-	defaultFormat      = "png"
-	defaultCount       = 1
-	defaultCompression = 100
-	defaultAPIPath     = "/openai/v1/images/generations"
-	defaultEditPath    = "/openai/v1/images/edits"
-	defaultTimeout     = 120
-	defaultOutputStem  = "generated_image"
+	defaultEndpoint   = "https://YOUR_RESOURCE.services.ai.azure.com"
+	defaultModel      = "MAI-Image-2.7"
+	defaultSize       = "1024x1024"
+	defaultCount      = 1
+	defaultTimeout    = 180
+	defaultOutputStem = "generated_image"
+)
+
+// MAI image API paths and limits (MAI-Image-2.7).
+const (
+	generationPath = "/mai/v1/images/generations"
+	editPath       = "/mai/v1/images/edits"
+	minSide        = 768
+	maxPixels      = 2048 * 2048
+	maxEditImages  = 5
 )
 
 // Config holds the fully-resolved settings used to perform a generation.
@@ -34,26 +40,19 @@ type Config struct {
 	TokenCommand string `toml:"token_command"`
 	Model        string `toml:"model"`
 	Size         string `toml:"size"`
-	Format       string `toml:"output_format"`
 	Count        int    `toml:"n"`
-	Compression  int    `toml:"output_compression"`
-	APIPath      string `toml:"api_path"`
-	EditPath     string `toml:"edit_api_path"`
+	Transparent  bool   `toml:"transparent"`
 	Timeout      int    `toml:"timeout_seconds"`
 }
 
 // defaultConfig returns a Config populated with the built-in defaults.
 func defaultConfig() Config {
 	return Config{
-		Endpoint:    defaultEndpoint,
-		Model:       defaultModel,
-		Size:        defaultSize,
-		Format:      defaultFormat,
-		Count:       defaultCount,
-		Compression: defaultCompression,
-		APIPath:     defaultAPIPath,
-		EditPath:    defaultEditPath,
-		Timeout:     defaultTimeout,
+		Endpoint: defaultEndpoint,
+		Model:    defaultModel,
+		Size:     defaultSize,
+		Count:    defaultCount,
+		Timeout:  defaultTimeout,
 	}
 }
 
@@ -81,6 +80,7 @@ func defaultConfigPath() (string, error) {
 
 // loadFileConfig decodes over defaults so omitted numbers and explicit zeros
 // remain distinct. A missing file returns an empty Config and found=false.
+// Unknown keys (e.g. output_format or api_path from older releases) are ignored.
 func loadFileConfig(path string) (Config, bool, error) {
 	c := defaultConfig()
 	data, err := os.ReadFile(path)
@@ -121,11 +121,10 @@ type stringFlags struct {
 	tokenCommand string
 	model        string
 	size         string
-	format       string
 	count        int
 	countSet     bool
-	compression  int
-	compSet      bool
+	transparent  bool
+	transpSet    bool
 	timeout      int
 	timeoutSet   bool
 }
@@ -147,14 +146,11 @@ func mergeFlags(c *Config, f stringFlags) {
 	if f.size != "" {
 		c.Size = f.size
 	}
-	if f.format != "" {
-		c.Format = f.format
-	}
 	if f.countSet {
 		c.Count = f.count
 	}
-	if f.compSet {
-		c.Compression = f.compression
+	if f.transpSet {
+		c.Transparent = f.transparent
 	}
 	if f.timeoutSet {
 		c.Timeout = f.timeout
@@ -183,19 +179,32 @@ func validateConfig(c Config) error {
 	if c.Count < 1 {
 		return fmt.Errorf("-n must be at least 1")
 	}
-	if c.Compression < 0 || c.Compression > 100 {
-		return fmt.Errorf("--compression must be between 0 and 100")
-	}
-	switch c.Format {
-	case "png", "jpeg", "webp":
-	default:
-		return fmt.Errorf("--format must be png, jpeg, or webp")
+	if _, _, err := parseSize(c.Size); err != nil {
+		return err
 	}
 	const maxTimeoutSeconds = int64((1<<63 - 1) / time.Second)
 	if c.Timeout < 1 || int64(c.Timeout) > maxTimeoutSeconds {
 		return fmt.Errorf("--timeout must be between 1 and %d seconds", maxTimeoutSeconds)
 	}
 	return nil
+}
+
+// parseSize parses a WxH size and checks it against the MAI-Image-2.7 limits:
+// each side at least 768 px and a total area of at most 2048x2048.
+func parseSize(s string) (int, int, error) {
+	ws, hs, ok := strings.Cut(strings.ToLower(strings.TrimSpace(s)), "x")
+	w, werr := strconv.Atoi(ws)
+	h, herr := strconv.Atoi(hs)
+	if !ok || werr != nil || herr != nil {
+		return 0, 0, fmt.Errorf("--size must be WIDTHxHEIGHT, e.g. 1024x1024 (got %q)", s)
+	}
+	if w < minSide || h < minSide {
+		return 0, 0, fmt.Errorf("--size %dx%d: each side must be at least %d px", w, h, minSide)
+	}
+	if w*h > maxPixels {
+		return 0, 0, fmt.Errorf("--size %dx%d: area must not exceed 2048x2048 (%d px)", w, h, maxPixels)
+	}
+	return w, h, nil
 }
 
 // resolveToken returns the bearer token to use. An explicitly-provided token
@@ -253,17 +262,8 @@ func applyFileOverrides(c *Config, f Config) {
 	if f.Size != "" {
 		c.Size = f.Size
 	}
-	if f.Format != "" {
-		c.Format = f.Format
-	}
 	c.Count = f.Count
-	c.Compression = f.Compression
-	if f.APIPath != "" {
-		c.APIPath = f.APIPath
-	}
-	if f.EditPath != "" {
-		c.EditPath = f.EditPath
-	}
+	c.Transparent = f.Transparent
 	c.Timeout = f.Timeout
 }
 
@@ -284,29 +284,22 @@ endpoint = "` + defaultEndpoint + `"
 # Env: AZURE_AI_TOKEN_COMMAND, flag: --token-command
 # token_command = "az account get-access-token --resource https://ai.azure.com --query accessToken -o tsv"
 
-# Model deployment name.
+# MAI image model deployment name (MAI-Image-2.7 or MAI-Image-2.7-Flash).
 model = "` + defaultModel + `"
 
-# Image size, e.g. 1024x1024, 1024x1536, 1536x1024.
+# Output size WIDTHxHEIGHT. Each side >= 768 px, area <= 2048x2048.
+# Examples: 1024x1024 (icons, logos), 1536x1024, 2048x1152 (16:9 slides).
 size = "` + defaultSize + `"
 
-# Output image format: png, jpeg, webp.
-output_format = "` + defaultFormat + `"
-
-# Number of images to generate.
+# Number of images.
 n = 1
 
-# Output compression (0-100), applies to lossy formats.
-output_compression = 100
-
-# Request path appended to the endpoint.
-api_path = "` + defaultAPIPath + `"
-
-# Request path for image edits (used when --image is provided).
-edit_api_path = "` + defaultEditPath + `"
+# Always request a transparent background (RGBA PNG). Usually set per run
+# with --transparent instead.
+transparent = false
 
 # Timeout in seconds, applied separately to token commands and HTTP requests.
-timeout_seconds = 120
+timeout_seconds = 180
 `
 
 // writeSampleConfig writes the commented sample config to path, creating parent

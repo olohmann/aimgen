@@ -15,16 +15,17 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
-// generationRequest is the JSON payload sent to the images endpoint.
+// generationRequest is the JSON payload sent to the MAI generations endpoint.
 type generationRequest struct {
-	Prompt            string `json:"prompt"`
-	Model             string `json:"model"`
-	Size              string `json:"size"`
-	N                 int    `json:"n"`
-	OutputFormat      string `json:"output_format"`
-	OutputCompression int    `json:"output_compression"`
+	Model      string `json:"model"`
+	Prompt     string `json:"prompt"`
+	Width      int    `json:"width"`
+	Height     int    `json:"height"`
+	Background string `json:"background,omitempty"`
 }
 
 // generationResponse is the relevant subset of a successful response.
@@ -71,71 +72,113 @@ func newClient(httpClient *http.Client, cfg Config) *client {
 	return &client{httpClient: httpClient, cfg: cfg}
 }
 
-// generate posts the prompt and returns the decoded image bytes for each result.
+// maxParallel caps concurrent generation requests when n > 1.
+const maxParallel = 4
+
+// background returns the MAI background value, or "" to omit the field.
+func (c *client) background() string {
+	if c.cfg.Transparent {
+		return "transparent"
+	}
+	return ""
+}
+
+// generate returns cfg.Count images for the prompt.
 func (c *client) generate(ctx context.Context, prompt string) ([][]byte, error) {
+	width, height, err := parseSize(c.cfg.Size)
+	if err != nil {
+		return nil, err
+	}
 	body, err := json.Marshal(generationRequest{
-		Prompt:            prompt,
-		Model:             c.cfg.Model,
-		Size:              c.cfg.Size,
-		N:                 c.cfg.Count,
-		OutputFormat:      c.cfg.Format,
-		OutputCompression: c.cfg.Compression,
+		Model:      c.cfg.Model,
+		Prompt:     prompt,
+		Width:      width,
+		Height:     height,
+		Background: c.background(),
 	})
 	if err != nil {
 		return nil, err
 	}
-
-	url := strings.TrimRight(c.cfg.Endpoint, "/") + c.cfg.APIPath
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.cfg.Token)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	return decodeImageResponse(resp)
+	return c.fanOut(ctx, generationPath, "application/json", body)
 }
 
-// edit posts one or more input images plus a prompt to the edits endpoint and
-// returns the decoded image bytes for each result. An optional mask enables
-// inpainting. It builds a multipart/form-data body mirroring the generation
-// parameters (model, size, count, format) so behavior is consistent across modes.
-func (c *client) edit(ctx context.Context, prompt string, imagePaths []string, maskPath string) ([][]byte, error) {
+// fanOut posts the same request cfg.Count times. MAI endpoints return one image
+// per request and reject n, so n > 1 becomes parallel requests; results keep
+// request order and the first failure cancels the rest.
+func (c *client) fanOut(ctx context.Context, path, contentType string, body []byte) ([][]byte, error) {
+	if c.cfg.Count <= 1 {
+		return c.post(ctx, path, contentType, body)
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make([][][]byte, c.cfg.Count)
+	errs := make([]error, c.cfg.Count)
+	sem := make(chan struct{}, maxParallel)
+	var wg sync.WaitGroup
+	for i := range results {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				errs[i] = ctx.Err()
+				return
+			}
+			defer func() { <-sem }()
+			results[i], errs[i] = c.post(ctx, path, contentType, body)
+			if errs[i] != nil {
+				cancel()
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if err := firstError(errs); err != nil {
+		return nil, err
+	}
+	var images [][]byte
+	for _, r := range results {
+		images = append(images, r...)
+	}
+	return images, nil
+}
+
+// firstError prefers an API or transport error over the context cancellations
+// it triggered in sibling requests.
+func firstError(errs []error) error {
+	var canceled error
+	for _, err := range errs {
+		switch {
+		case err == nil:
+		case errors.Is(err, context.Canceled):
+			canceled = err
+		default:
+			return err
+		}
+	}
+	return canceled
+}
+
+// edit posts 1-5 reference images plus a prompt to the MAI edits endpoint.
+// Images are sent as repeated "image" fields in upload order, so the prompt can
+// refer to them as "image 1", "image 2", and so on.
+func (c *client) edit(ctx context.Context, prompt string, imagePaths []string) ([][]byte, error) {
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 
-	fields := map[string]string{
-		"prompt":             prompt,
-		"model":              c.cfg.Model,
-		"size":               c.cfg.Size,
-		"n":                  strconv.Itoa(c.cfg.Count),
-		"output_format":      c.cfg.Format,
-		"output_compression": strconv.Itoa(c.cfg.Compression),
+	fields := [][2]string{{"model", c.cfg.Model}, {"prompt", prompt}}
+	if bg := c.background(); bg != "" {
+		fields = append(fields, [2]string{"background", bg})
 	}
-	for k, v := range fields {
-		if err := mw.WriteField(k, v); err != nil {
+	for _, f := range fields {
+		if err := mw.WriteField(f[0], f[1]); err != nil {
 			return nil, err
 		}
-	}
-
-	// Single image uses the "image" field; multiple images use "image[]".
-	imageField := "image"
-	if len(imagePaths) > 1 {
-		imageField = "image[]"
 	}
 	for _, p := range imagePaths {
-		if err := addFilePart(mw, imageField, p); err != nil {
-			return nil, err
-		}
-	}
-	if maskPath != "" {
-		if err := addFilePart(mw, "mask", maskPath); err != nil {
+		if err := addFilePart(mw, "image", p); err != nil {
 			return nil, err
 		}
 	}
@@ -143,21 +186,70 @@ func (c *client) edit(ctx context.Context, prompt string, imagePaths []string, m
 		return nil, err
 	}
 
-	url := strings.TrimRight(c.cfg.Endpoint, "/") + c.cfg.EditPath
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, &body)
-	if err != nil {
-		return nil, err
+	return c.fanOut(ctx, editPath, mw.FormDataContentType(), body.Bytes())
+}
+
+// Retry policy for 429 responses. MAI deployments have low request-per-minute
+// limits, so parallel or back-to-back runs routinely hit them.
+const (
+	maxRetries        = 3
+	defaultRetryAfter = 10 * time.Second
+	maxRetryAfter     = 60 * time.Second
+)
+
+// post sends body to path and decodes the image response, retrying rate-limited
+// requests after the server's Retry-After delay while ctx allows.
+func (c *client) post(ctx context.Context, path, contentType string, body []byte) ([][]byte, error) {
+	url := strings.TrimRight(c.cfg.Endpoint, "/") + path
+	for attempt := 0; ; attempt++ {
+		images, retryIn, err := c.attempt(ctx, url, contentType, body)
+		if retryIn < 0 || attempt == maxRetries {
+			return images, err
+		}
+		timer := time.NewTimer(retryIn)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, err
+		case <-timer.C:
+		}
 	}
-	req.Header.Set("Content-Type", mw.FormDataContentType())
+}
+
+// attempt performs one request bounded by cfg.Timeout. For a 429 response it
+// returns the API error plus the delay before retrying; otherwise retryIn < 0.
+func (c *client) attempt(ctx context.Context, url, contentType string, body []byte) (images [][]byte, retryIn time.Duration, err error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(c.cfg.Timeout)*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, -1, err
+	}
+	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Authorization", "Bearer "+c.cfg.Token)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, -1, err
 	}
 	defer resp.Body.Close()
+	images, err = decodeImageResponse(resp)
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return nil, retryAfter(resp.Header), err
+	}
+	return images, -1, err
+}
 
-	return decodeImageResponse(resp)
+// retryAfter reads retry-after-ms or Retry-After (seconds), capped and with a
+// default when the server sends neither.
+func retryAfter(h http.Header) time.Duration {
+	d := defaultRetryAfter
+	if ms, err := strconv.Atoi(h.Get("retry-after-ms")); err == nil && ms >= 0 {
+		d = time.Duration(ms) * time.Millisecond
+	} else if sec, err := strconv.Atoi(h.Get("Retry-After")); err == nil && sec >= 0 {
+		d = time.Duration(sec) * time.Second
+	}
+	return min(d, maxRetryAfter)
 }
 
 // addFilePart streams a file into the multipart writer under the given field
@@ -198,8 +290,8 @@ func contentTypeFor(path string) string {
 }
 
 // decodeImageResponse reads an image endpoint response, mapping non-2xx status
-// to a structured apiErr and decoding each base64 image payload. It is shared by
-// the generate and edit paths, which return the same response shape.
+// to a structured apiErr and decoding each base64 image payload. Generations
+// and edits return the same response shape.
 func decodeImageResponse(resp *http.Response) ([][]byte, error) {
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {

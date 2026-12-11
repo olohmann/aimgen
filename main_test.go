@@ -162,9 +162,9 @@ func TestRunPromptFile(t *testing.T) {
 			wantPrompt := "a fox near a caf\u00e9\n  with autumn leaves"
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var prompt string
-				wantPath := defaultAPIPath
+				wantPath := generationPath
 				if editing {
-					wantPath = defaultEditPath
+					wantPath = editPath
 					if err := r.ParseMultipartForm(1 << 20); err != nil {
 						t.Errorf("parse edit request: %v", err)
 						http.Error(w, "bad multipart", http.StatusBadRequest)
@@ -256,7 +256,9 @@ func TestRunInvalidInputBeforeTokenCommand(t *testing.T) {
 	blankPrompt := filepath.Join(dir, "blank.txt")
 	zeroCount := filepath.Join(dir, "count.toml")
 	zeroTimeout := filepath.Join(dir, "timeout.toml")
+	smallSize := filepath.Join(dir, "size.toml")
 	for path, content := range map[string]string{
+		smallSize:   `size = "512x512"`,
 		emptyPrompt: "",
 		blankPrompt: " \t\r\n ",
 		zeroCount:   "n = 0",
@@ -282,12 +284,15 @@ func TestRunInvalidInputBeforeTokenCommand(t *testing.T) {
 		{"zero timeout flag", []string{"--timeout", "0", "fox"}, "--timeout must be"},
 		{"zero timeout config", []string{"--config", zeroTimeout, "fox"}, "--timeout must be"},
 		{"negative timeout", []string{"--timeout", "-1", "fox"}, "--timeout must be"},
-		{"invalid compression", []string{"--compression", "101", "fox"}, "--compression must be"},
-		{"invalid format", []string{"--format", "gif", "fox"}, "--format must be"},
-		{"mask without image", []string{"--mask", "mask.png", "fox"}, "--mask requires"},
+		{"size too small", []string{"--size", "512x512", "fox"}, "at least 768"},
+		{"size too large", []string{"--size", "4096x2048", "fox"}, "2048x2048"},
+		{"size config", []string{"--config", smallSize, "fox"}, "at least 768"},
+		{"malformed size", []string{"--size", "big", "fox"}, "WIDTHxHEIGHT"},
+		{"non-png output", []string{"-o", "out.jpg", "fox"}, "use a .png path"},
+		{"too many images", []string{"--image", emptyPrompt, "--image", emptyPrompt, "--image", emptyPrompt,
+			"--image", emptyPrompt, "--image", emptyPrompt, "--image", emptyPrompt, "fox"}, "at most 5"},
 		{"missing image", []string{"--image", filepath.Join(dir, "missing.png"), "fox"}, "--image"},
 		{"image directory", []string{"--image", dir, "fox"}, "--image"},
-		{"missing mask", []string{"--image", emptyPrompt, "--mask", filepath.Join(dir, "missing.png"), "fox"}, "--mask"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -300,52 +305,31 @@ func TestRunInvalidInputBeforeTokenCommand(t *testing.T) {
 	}
 }
 
-func TestRunOutputFormat(t *testing.T) {
+func TestRunOutputNames(t *testing.T) {
 	tests := []struct {
-		name   string
-		args   []string
-		config string
-		format string
-		names  []string
+		name  string
+		args  []string
+		names []string
 	}{
-		{"default", nil, "", "png", []string{"generated_image.png"}},
-		{"jpeg", []string{"--format", "jpeg"}, "", "jpeg", []string{"generated_image.jpeg"}},
-		{"webp", []string{"--format", "webp"}, "", "webp", []string{"generated_image.webp"}},
-		{"config jpeg", nil, "output_format = \"jpeg\"\noutput_compression = 0", "jpeg", []string{"generated_image.jpeg"}},
-		{"multiple", []string{"--format", "webp", "-n", "2"}, "", "webp", []string{"generated_image_1.webp", "generated_image_2.webp"}},
-		{"short output", []string{"--format", "jpeg", "-o", "custom.data"}, "", "jpeg", []string{"custom.data"}},
-		{"long output", []string{"--format", "webp", "--out", "custom.png"}, "", "webp", []string{"custom.png"}},
-		{"short output wins", []string{"--out", "long.png", "-o", "short.png"}, "", "png", []string{"short.png"}},
+		{"default", nil, []string{"generated_image.png"}},
+		{"multiple", []string{"-n", "2"}, []string{"generated_image_1.png", "generated_image_2.png"}},
+		{"short output", []string{"-o", "custom.png"}, []string{"custom.png"}},
+		{"no extension", []string{"-o", "custom"}, []string{"custom"}},
+		{"long output", []string{"--out", "custom.PNG"}, []string{"custom.PNG"}},
+		{"short output wins", []string{"--out", "long.png", "-o", "short.png"}, []string{"short.png"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Chdir(t.TempDir())
-			if err := os.WriteFile("config.toml", []byte(tt.config), 0o644); err != nil {
-				t.Fatal(err)
-			}
 			image := []byte("image data")
 			encoded := base64.StdEncoding.EncodeToString(image)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				var request generationRequest
-				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
-					t.Errorf("decode request: %v", err)
-					http.Error(w, "bad JSON", http.StatusBadRequest)
-					return
-				}
-				if request.OutputFormat != tt.format || request.N != len(tt.names) {
-					t.Errorf("format/count = %s/%d, want %s/%d", request.OutputFormat, request.N, tt.format, len(tt.names))
-				}
-				if tt.name == "config jpeg" && request.OutputCompression != 0 {
-					t.Errorf("compression = %d, want explicit config zero", request.OutputCompression)
-				}
-				data := make([]map[string]string, len(tt.names))
-				for i := range data {
-					data[i] = map[string]string{"b64_json": encoded}
-				}
-				json.NewEncoder(w).Encode(map[string]any{"data": data})
+				json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]string{{"b64_json": encoded}},
+				})
 			}))
 			defer srv.Close()
-			args := []string{"--config", "config.toml", "--endpoint", srv.URL, "--token", "t", "--quiet"}
+			args := []string{"--endpoint", srv.URL, "--token", "t", "--quiet"}
 			args = append(args, tt.args...)
 			args = append(args, "a fox")
 			code, stdout, stderr := captureRun(t, args, nil)
@@ -357,6 +341,36 @@ func TestRunOutputFormat(t *testing.T) {
 				if err != nil || string(data) != string(image) {
 					t.Errorf("read %s: data = %q, err = %v", name, data, err)
 				}
+			}
+		})
+	}
+}
+
+func TestRunTransparentWarning(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		alpha uint8
+		warn  bool
+	}{
+		{"transparent output", 0, false},
+		{"opaque output", 255, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			encoded := base64.StdEncoding.EncodeToString(pngWithAlpha(t, tt.alpha))
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]string{{"b64_json": encoded}},
+				})
+			}))
+			defer srv.Close()
+			out := filepath.Join(t.TempDir(), "icon.png")
+			args := []string{"--endpoint", srv.URL, "--token", "t", "--quiet", "--transparent", "-o", out, "an icon"}
+			code, stdout, stderr := captureRun(t, args, nil)
+			if code != exitOK || strings.TrimSpace(stdout) != out {
+				t.Fatalf("code = %d, stdout = %q, stderr = %q", code, stdout, stderr)
+			}
+			if got := strings.Contains(stderr, "no transparent pixels"); got != tt.warn {
+				t.Errorf("warning = %v, want %v (stderr: %q)", got, tt.warn, stderr)
 			}
 		})
 	}
@@ -517,16 +531,6 @@ func TestResolvePrompt(t *testing.T) {
 	}
 }
 
-func TestRunMaskWithoutImage(t *testing.T) {
-	code, _, stderr := captureRun(t, []string{"--token", "t", "--mask", "m.png", "a fox"}, nil)
-	if code != exitUsage {
-		t.Errorf("code = %d, want %d", code, exitUsage)
-	}
-	if stderr == "" {
-		t.Error("expected error message")
-	}
-}
-
 func TestRunMissingImageFile(t *testing.T) {
 	code, _, stderr := captureRun(t, []string{"--token", "t", "--image", "/no/such/file.png", "a fox"}, nil)
 	if code != exitUsage {
@@ -570,8 +574,8 @@ func TestRunEditSuccess(t *testing.T) {
 	if code != exitOK {
 		t.Fatalf("code = %d, want %d (stderr: %s)", code, exitOK, stderr)
 	}
-	if gotPath != defaultEditPath {
-		t.Errorf("server path = %q, want %q", gotPath, defaultEditPath)
+	if gotPath != editPath {
+		t.Errorf("server path = %q, want %q", gotPath, editPath)
 	}
 	if stdout == "" {
 		t.Error("expected output path on stdout")

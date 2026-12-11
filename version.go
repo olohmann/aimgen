@@ -6,7 +6,7 @@ import "fmt"
 // -X main.date=...". The defaults apply to a plain `go build` with no injection;
 // `make build`/`make dist` and the release workflow derive them from git.
 var (
-	version = "0.11.0-dev"
+	version = "0.12.0-dev"
 	commit  = "none"
 	date    = "unknown"
 )

@@ -1,16 +1,22 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"image"
+	"image/png"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -27,13 +33,13 @@ func TestGenerateSuccess(t *testing.T) {
 	encoded := base64.StdEncoding.EncodeToString(pngBytes)
 
 	var gotAuth, gotCT string
-	var gotBody generationRequest
+	var gotBody map[string]any
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		gotCT = r.Header.Get("Content-Type")
-		if r.URL.Path != defaultAPIPath {
-			t.Errorf("path = %q, want %q", r.URL.Path, defaultAPIPath)
+		if r.URL.Path != generationPath {
+			t.Errorf("path = %q, want %q", r.URL.Path, generationPath)
 		}
 		body, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(body, &gotBody)
@@ -47,7 +53,7 @@ func TestGenerateSuccess(t *testing.T) {
 
 	cfg := testConfig(srv.URL)
 	cfg.Model = "my-model"
-	cfg.Size = "512x512"
+	cfg.Size = "1792x1008"
 	c := newClient(srv.Client(), cfg)
 
 	images, err := c.generate(context.Background(), "a fox")
@@ -66,8 +72,118 @@ func TestGenerateSuccess(t *testing.T) {
 	if gotCT != "application/json" {
 		t.Errorf("content-type = %q", gotCT)
 	}
-	if gotBody.Prompt != "a fox" || gotBody.Model != "my-model" || gotBody.Size != "512x512" {
-		t.Errorf("request body = %+v", gotBody)
+	want := map[string]any{"prompt": "a fox", "model": "my-model", "width": 1792.0, "height": 1008.0}
+	if len(gotBody) != len(want) {
+		t.Errorf("request body = %v, want exactly %v", gotBody, want)
+	}
+	for k, v := range want {
+		if gotBody[k] != v {
+			t.Errorf("request %s = %v, want %v", k, gotBody[k], v)
+		}
+	}
+}
+
+func TestGenerateTransparentFanOut(t *testing.T) {
+	var mu sync.Mutex
+	var requests int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body generationRequest
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body.Background != "transparent" {
+			t.Errorf("background = %q, want transparent", body.Background)
+		}
+		mu.Lock()
+		requests++
+		n := requests
+		mu.Unlock()
+		json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]string{{"b64_json": base64.StdEncoding.EncodeToString([]byte{byte(n)})}},
+		})
+	}))
+	defer srv.Close()
+
+	cfg := testConfig(srv.URL)
+	cfg.Count = 3
+	cfg.Transparent = true
+	images, err := newClient(srv.Client(), cfg).generate(context.Background(), "a fox")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requests != 3 || len(images) != 3 {
+		t.Fatalf("requests = %d, images = %d, want 3 each", requests, len(images))
+	}
+}
+
+func TestGenerateRetriesRateLimit(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		failures  int
+		wantErr   bool
+		wantCalls int
+	}{
+		{"recovers", 2, false, 3},
+		{"gives up", maxRetries + 1, true, maxRetries + 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if body, _ := io.ReadAll(r.Body); !strings.Contains(string(body), `"prompt":"x"`) {
+					t.Errorf("retry body = %q", body)
+				}
+				if calls <= tt.failures {
+					w.Header().Set("Retry-After", "0")
+					w.WriteHeader(http.StatusTooManyRequests)
+					json.NewEncoder(w).Encode(map[string]any{
+						"error": map[string]string{"code": "RateLimitReached", "message": "slow down"},
+					})
+					return
+				}
+				json.NewEncoder(w).Encode(map[string]any{
+					"data": []map[string]string{{"b64_json": base64.StdEncoding.EncodeToString([]byte("x"))}},
+				})
+			}))
+			defer srv.Close()
+
+			_, err := newClient(srv.Client(), testConfig(srv.URL)).generate(context.Background(), "x")
+			var ae *apiErr
+			if gotErr := errors.As(err, &ae) && ae.code == "RateLimitReached"; gotErr != tt.wantErr || (!tt.wantErr && err != nil) {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if calls != tt.wantCalls {
+				t.Errorf("calls = %d, want %d", calls, tt.wantCalls)
+			}
+		})
+	}
+}
+
+func TestGenerateFanOutError(t *testing.T) {
+	var mu sync.Mutex
+	var requests int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		n := requests
+		mu.Unlock()
+		if n == 2 {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]string{"code": "content_safety_violation", "message": "blocked"},
+			})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]string{{"b64_json": base64.StdEncoding.EncodeToString([]byte("x"))}},
+		})
+	}))
+	defer srv.Close()
+
+	cfg := testConfig(srv.URL)
+	cfg.Count = 3
+	_, err := newClient(srv.Client(), cfg).generate(context.Background(), "x")
+	var ae *apiErr
+	if !errors.As(err, &ae) || ae.code != "content_safety_violation" {
+		t.Fatalf("error = %v (%T), want content_safety_violation apiErr", err, err)
 	}
 }
 
@@ -309,23 +425,23 @@ func TestEditSuccess(t *testing.T) {
 	defer srv.Close()
 
 	cfg := testConfig(srv.URL)
-	cfg.Model = "gpt-image-2"
+	cfg.Model = "MAI-Image-2.7"
 	c := newClient(srv.Client(), cfg)
 
-	images, err := c.edit(context.Background(), "make it blue", []string{imgPath}, "")
+	images, err := c.edit(context.Background(), "make it blue", []string{imgPath})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if len(images) != 1 || string(images[0]) != string(outBytes) {
 		t.Fatalf("decoded bytes mismatch: %q", images)
 	}
-	if gotPath != defaultEditPath {
-		t.Errorf("path = %q, want %q", gotPath, defaultEditPath)
+	if gotPath != editPath {
+		t.Errorf("path = %q, want %q", gotPath, editPath)
 	}
 	if !strings.HasPrefix(gotCT, "multipart/form-data") {
 		t.Errorf("content-type = %q, want multipart/form-data", gotCT)
 	}
-	if gotPrompt != "make it blue" || gotModel != "gpt-image-2" {
+	if gotPrompt != "make it blue" || gotModel != "MAI-Image-2.7" {
 		t.Errorf("prompt=%q model=%q", gotPrompt, gotModel)
 	}
 	if string(gotImage) != string(inputBytes) {
@@ -333,42 +449,88 @@ func TestEditSuccess(t *testing.T) {
 	}
 }
 
-func TestEditMultipleImagesAndMask(t *testing.T) {
+func TestEditMultipleImagesTransparent(t *testing.T) {
 	dir := t.TempDir()
 	paths := []string{filepath.Join(dir, "a.png"), filepath.Join(dir, "b.png")}
-	for _, p := range paths {
-		if err := os.WriteFile(p, []byte("img"), 0o644); err != nil {
+	for i, p := range paths {
+		if err := os.WriteFile(p, []byte{byte('a' + i)}, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	maskPath := filepath.Join(dir, "mask.png")
-	if err := os.WriteFile(maskPath, []byte("mask"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 
-	var imageCount, maskCount int
+	var mu sync.Mutex
+	var form *multipart.Form
+	var requests int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseMultipartForm(10 << 20); err != nil {
 			t.Errorf("ParseMultipartForm: %v", err)
 		}
-		imageCount = len(r.MultipartForm.File["image[]"])
-		maskCount = len(r.MultipartForm.File["mask"])
+		mu.Lock()
+		form = r.MultipartForm
+		requests++
+		mu.Unlock()
 		json.NewEncoder(w).Encode(map[string]any{
 			"data": []map[string]string{{"b64_json": base64.StdEncoding.EncodeToString([]byte("x"))}},
 		})
 	}))
 	defer srv.Close()
 
-	c := newClient(srv.Client(), testConfig(srv.URL))
-	if _, err := c.edit(context.Background(), "combine", paths, maskPath); err != nil {
+	cfg := testConfig(srv.URL)
+	cfg.Count = 2
+	cfg.Transparent = true
+	if _, err := newClient(srv.Client(), cfg).edit(context.Background(), "combine", paths); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if imageCount != 2 {
-		t.Errorf("image[] parts = %d, want 2", imageCount)
+	images := form.File["image"]
+	if len(images) != 2 || len(form.File["image[]"]) != 0 {
+		t.Fatalf("image parts = %d (image[] = %d), want 2 repeated image fields", len(images), len(form.File["image[]"]))
 	}
-	if maskCount != 1 {
-		t.Errorf("mask parts = %d, want 1", maskCount)
+	for i, fh := range images {
+		f, _ := fh.Open()
+		data, _ := io.ReadAll(f)
+		f.Close()
+		if string(data) != string([]byte{byte('a' + i)}) {
+			t.Errorf("image %d out of order: %q", i+1, data)
+		}
 	}
+	if got := form.Value["background"]; len(got) != 1 || got[0] != "transparent" {
+		t.Errorf("background = %v, want transparent", got)
+	}
+	if requests != 2 {
+		t.Errorf("requests = %d, want 2 (n fans out)", requests)
+	}
+	for _, k := range []string{"n", "size", "output_format", "output_compression", "mask"} {
+		if _, ok := form.Value[k]; ok {
+			t.Errorf("unexpected field %q sent to MAI", k)
+		}
+	}
+}
+
+func TestHasTransparency(t *testing.T) {
+	if ok, err := hasTransparency(pngWithAlpha(t, 0)); err != nil || !ok {
+		t.Errorf("transparent PNG: ok = %v, err = %v", ok, err)
+	}
+	if ok, err := hasTransparency(pngWithAlpha(t, 255)); err != nil || ok {
+		t.Errorf("opaque RGBA PNG: ok = %v, err = %v", ok, err)
+	}
+	if _, err := hasTransparency([]byte("not a png")); err == nil {
+		t.Error("expected decode error")
+	}
+}
+
+// pngWithAlpha encodes a 2x2 NRGBA PNG whose top-left pixel has the given alpha.
+func pngWithAlpha(t *testing.T, alpha uint8) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, 2, 2))
+	for i := range img.Pix {
+		img.Pix[i] = 255
+	}
+	img.Pix[3] = alpha
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
 }
 
 func TestEditAPIError(t *testing.T) {
@@ -386,7 +548,7 @@ func TestEditAPIError(t *testing.T) {
 	defer srv.Close()
 
 	c := newClient(srv.Client(), testConfig(srv.URL))
-	_, err := c.edit(context.Background(), "x", []string{imgPath}, "")
+	_, err := c.edit(context.Background(), "x", []string{imgPath})
 	if err == nil {
 		t.Fatal("expected error")
 	}
